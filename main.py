@@ -18,21 +18,27 @@ from _history import store as history_store
 from _illumination import read_light
 from _packet import PacketConnection, SensorReport, open_link
 from _reconciler import (
+    STATE_PATH,
     ReconcilerCommand,
     ReconcilerConfig,
     ReconcilerState,
     ReconcilerTune,
     load_settings,
+    load_state,
     reconcile_sensor_data,
+    save_state,
+    state_snapshot,
 )
 from _store import add_segment, last_segments
 
 last_report: SensorReport | None = None
 last_command: ReconcilerCommand | None = None
-reconciler_state = ReconcilerState()
-
 reconciler_config = load_settings('config.json', ReconcilerConfig(), create=True)
 reconciler_tune = load_settings('tune.json', ReconcilerTune(), create=True)
+# Resume the temperature integral term (and estimator) from the last run, if recent enough.
+reconciler_state: ReconcilerState = load_state(STATE_PATH, reconciler_tune)
+print('Resumed controller state: temperature integral output',
+      round(reconciler_tune.peltier_Ki * reconciler_state.integral_temp, 1))
 
 print("Reconciler Config:", reconciler_config)
 print("Reconciler Tune:", reconciler_tune)
@@ -120,6 +126,16 @@ async def read_task(port: str, records: asyncio.Queue):
             reconciler_state = reconciler_state.reset()
         await asyncio.sleep(2)
 
+async def persist_state(interval_s: float = 30.0):
+    """Save the controller state periodically; a slow disk never blocks the control loop."""
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            await asyncio.to_thread(save_state, state_snapshot(reconciler_state, reconciler_tune), STATE_PATH)
+        except (OSError, TypeError, ValueError) as exc:
+            print(f'Controller state not saved: {exc!r}')
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     port = os.environ.get('SMART_FARM_SERIAL_PORT')
@@ -132,6 +148,7 @@ async def lifespan(app: FastAPI):
         # Parse recent history once up front so the dashboard's first chart load is fast.
         warm_task = tasks.create_task(asyncio.to_thread(history_store.query, None, None, 1000))
         camera_task = tasks.create_task(_camera.capture_task())
+        persist_task = tasks.create_task(persist_state())
         try:
             yield
         finally:
@@ -139,6 +156,9 @@ async def lifespan(app: FastAPI):
             history_task.cancel()
             warm_task.cancel()
             camera_task.cancel()
+            persist_task.cancel()
+            with suppress(OSError, TypeError, ValueError):  # last snapshot on a clean shutdown
+                save_state(state_snapshot(reconciler_state, reconciler_tune), STATE_PATH)
 
 app = FastAPI(lifespan=lifespan)
 

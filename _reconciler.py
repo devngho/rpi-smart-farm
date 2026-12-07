@@ -1,5 +1,7 @@
 import json
-from dataclasses import asdict, dataclass, field
+import os
+import time
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from datetime import time as dt_time
 from math import exp, isfinite
@@ -29,6 +31,11 @@ class ReconcilerConfig:
     fallback_max_s: float = 4 * 3600.0
     fallback_max_level: int = 512
 
+    # The temperature controller's integral term survives restarts and sensor/USB dropouts
+    # (it holds the steady heater output, which otherwise takes ~10 min to rebuild), unless it
+    # was last updated longer ago than this; then conditions may have changed and it restarts at 0.
+    resume_max_age_s: float = 3 * 3600.0
+
     def __post_init__(self):
         if not isfinite(self.sensor_timeout_s) or self.sensor_timeout_s <= 0:
             raise ValueError('sensor_timeout_s must be finite and positive')
@@ -39,6 +46,8 @@ class ReconcilerConfig:
             raise ValueError('inner_hold_s and fallback_max_s must be finite and >= 0')
         if not 0 <= self.fallback_max_level <= 1023:
             raise ValueError('fallback_max_level must be within 0..1023')
+        if not (isfinite(self.resume_max_age_s) and self.resume_max_age_s >= 0):
+            raise ValueError('resume_max_age_s must be finite and >= 0')
 
 @dataclass
 class ReconcilerTune:
@@ -182,9 +191,56 @@ class ReconcilerState:
     temp_source: str = 'none'
     estimator: InnerEstimator = field(default_factory=InnerEstimator)
 
+    integral_at: float | None = None   # wall-clock time integral_temp was last updated
+
     def reset(self) -> 'ReconcilerState':
-        """Fresh controller state that keeps what the inner-temperature estimator has learned."""
-        return ReconcilerState(estimator=self.estimator)
+        """Fresh controller state (no stale filter or derivative history) that keeps what the
+        inner-temperature estimator has learned and the temperature integral term."""
+        return ReconcilerState(estimator=self.estimator, integral_temp=self.integral_temp,
+                               integral_at=self.integral_at)
+
+
+# ---------- persistence across restarts ----------
+STATE_PATH = './data/controller_state.json'
+
+
+def state_snapshot(state: ReconcilerState, tune: 'ReconcilerTune') -> dict:
+    """What is worth keeping across a restart. The integral term is stored as its output
+    contribution (Ki * integral), so it carries over if peltier_Ki is changed meanwhile."""
+    return {'saved_at': time.time(), 'integral_at': state.integral_at,
+            'i_temp_output': tune.peltier_Ki * state.integral_temp,
+            'estimator': asdict(state.estimator)}
+
+
+def save_state(snapshot: dict, path: str = STATE_PATH) -> None:
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(snapshot, f)
+    os.replace(tmp, path)  # never leave a half-written file behind
+
+
+def load_state(path: str, tune: 'ReconcilerTune') -> ReconcilerState:
+    """Controller state saved by a previous run, or a fresh one. Ageing out an old integral
+    term is left to reconcile_sensor_data (config.resume_max_age_s)."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        names = {f.name for f in fields(InnerEstimator)}
+        estimator = InnerEstimator(**{k: v for k, v in data.get('estimator', {}).items() if k in names})
+        i_out = float(data.get('i_temp_output', 0.0))
+        if tune.peltier_Ki > 0 and isfinite(i_out):
+            i_out = _clamp(i_out, -tune.aw_limit, tune.aw_limit)
+            integral = i_out / tune.peltier_Ki
+        else:
+            integral = 0.0
+        at = data.get('integral_at')
+        return ReconcilerState(estimator=estimator, integral_temp=integral,
+                               integral_at=float(at) if at is not None else None)
+    except FileNotFoundError:
+        return ReconcilerState()
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        print(f'Ignoring unreadable controller state {path}: {exc!r}')
+        return ReconcilerState()
 
 # ---------- helpers ----------
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -272,12 +328,18 @@ def reconcile_sensor_data(
     est.observe(report, config, tune)
     source, temp = est.source(report, config)
     state.temp_source = source
+    now = report.received_at
+    if state.integral_at is not None and not 0 <= now - state.integral_at <= config.resume_max_age_s:
+        state.integral_temp = 0.0  # too old (or clock jumped back): conditions may have changed
+        state.integral_at = None
     if temp is None:
         state.temp_ema.clear()
         state.filt_temp = None
-        state.integral_temp = state.last_temp_error = state.der_temp = 0.0
+        # keep integral_temp (and its age) so control resumes at the right output afterwards
+        state.last_temp_error = state.der_temp = 0.0
         est.applied(0, 0, config.cooling_direction)
         return state, ReconcilerCommand(pump_level, 0, 0, 'none', None)
+    state.integral_at = now
 
     temp_sma = temp
     if tune.temp_ema_count > 0:
@@ -320,6 +382,8 @@ def reconcile_sensor_data(
         peltier_level = min(peltier_level, config.fallback_max_level)
     if peltier_level < tune.cutoff:
         peltier_level = 0
+    if peltier_level == 0:
+        peltier_forward = 0  # direction is meaningless when off; same as the no-temperature path
 
     est.applied(peltier_level, peltier_forward, config.cooling_direction)
     return state, ReconcilerCommand(
